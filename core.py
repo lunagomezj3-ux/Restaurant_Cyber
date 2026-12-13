@@ -1,4 +1,5 @@
 """Núcleo del simulador: inventario, IA de platos, pedidos, WhatsApp y red."""
+import html
 import json
 import math
 import os
@@ -10,15 +11,16 @@ import urllib.parse
 from contextlib import closing
 from datetime import datetime
 
-RESTAURANTE = "NEXUS KITCHEN"   # cambia aquí el nombre del restaurante
-ASISTENTE = "NYX"               # nombre del asistente virtual humanoide
+RESTAURANTE = "NIGHT CITY"   # cambia aquí el nombre del restaurante
+ASISTENTE = "VEKTRA"            # nombre del asistente virtual
+TELS_DEFAULT = ["3022017697", "3115178861", "3145859306"]  # WhatsApp que reciben los pedidos
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "restaurante.db")
 
 MARKUP = 2.3        # precio de venta = (costo + preparación) x MARKUP
 PREPARACION = 2000  # costo fijo por plato (gas, empaque, mano de obra)
 
 ALERGENOS = ["gluten", "lácteos", "huevo", "pescado", "frutos secos", "soya"]
-CARNES = {"Pollo crocante", "Pollo desmechado", "Carne de res", "Cerdo ahumado", "Pescado"}
+CARNES = {"Salchicha", "Chorizo", "Pollo crocante", "Pollo desmechado", "Carne de res", "Cerdo ahumado", "Pescado"}
 SABORES = ["dulce", "salado", "ácido", "picante", "ahumado"]
 NIVELES_PICANTE = ["Sin picante", "Suave", "Medio", "Alto"]
 PORCIONES = {"Pequeña": 0.85, "Normal": 1.0, "Grande": 1.3}
@@ -33,6 +35,8 @@ _INV = [
     ("Pescado", "Proteínas", 7800, 15, 2, ["salado", "ácido"], ["pescado"]),
     ("Huevo", "Proteínas", 1800, 40, 6, ["salado"], ["huevo"]),
     ("Proteína vegetal", "Proteínas", 4600, 20, 7, ["salado", "ahumado"], ["soya"]),
+    ("Salchicha", "Proteínas", 2500, 50, 4, ["salado", "ahumado"], []),
+    ("Chorizo", "Proteínas", 3500, 30, 5, ["ahumado", "picante"], []),
     ("Arroz", "Bases", 1200, 60, 30, ["salado"], []),
     ("Papa criolla", "Bases", 1500, 40, 5, ["salado"], []),
     ("Yuca", "Bases", 1400, 40, 4, ["salado"], []),
@@ -50,6 +54,8 @@ _INV = [
     ("BBQ neón", "Salsas", 800, 50, 15, ["dulce", "ahumado"], []),
     ("Salsa picante magenta", "Salsas", 700, 50, 20, ["picante"], []),
     ("Aderezo de la casa", "Salsas", 700, 50, 7, ["salado"], ["lácteos", "huevo"]),
+    ("Salsa rosada", "Salsas", 700, 50, 6, ["salado", "dulce"], ["huevo"]),
+    ("Salsa de piña", "Salsas", 700, 50, 10, ["dulce", "ácido"], []),
     ("Queso fundido", "Complementos", 1500, 40, 6, ["salado"], ["lácteos"]),
     ("Semillas tostadas", "Complementos", 900, 40, 30, ["salado"], []),
     ("Crocantes de plátano", "Complementos", 1000, 40, 20, ["salado"], []),
@@ -61,9 +67,11 @@ _INV = [
     ("Caldo especial", "Fijos", 1200, 40, 4, [], []),
     ("Pasta", "Fijos", 1700, 40, 30, [], ["gluten"]),
     ("Masa de pizza", "Fijos", 2000, 30, 2, [], ["gluten"]),
+    ("Papa a la francesa", "Fijos", 1500, 60, 4, [], []),
 ]
 
 TIPOS = {
+    "SALCHIPAPA CYBER": dict(fijos=["Papa a la francesa"], prot_solo=["Salchicha", "Chorizo", "Pollo crocante", "Cerdo ahumado", "Proteína vegetal"], base=False, veg=1, salsa=2, comp=1),
     "MATRIX BOWL": dict(fijos=[], base=True, veg=2, salsa=1, comp=1),
     "NEXUS BURGER": dict(fijos=["Pan brioche"], base=False, veg=2, salsa=1, comp=1),
     "NIGHT CITY TACOS": dict(fijos=["Tortilla de maíz"], base=False, veg=2, salsa=1, comp=1),
@@ -92,16 +100,21 @@ def init_db():
                 costo INTEGER, stock INTEGER, dias INTEGER, sabores TEXT, alergenos TEXT);
             CREATE TABLE IF NOT EXISTS pedidos(id INTEGER PRIMARY KEY AUTOINCREMENT, mesa TEXT,
                 cliente TEXT, tel_cliente TEXT, plato TEXT, tipo TEXT, ingredientes TEXT,
-                precio INTEGER, alergias TEXT, notas TEXT, estado TEXT, indicacion TEXT, creado TEXT);
+                precio INTEGER, alergias TEXT, notas TEXT, estado TEXT, indicacion TEXT, creado TEXT,
+                presupuesto INTEGER DEFAULT 0, riesgo TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS config(clave TEXT PRIMARY KEY, valor TEXT);
             """
         )
-        if c.execute("SELECT COUNT(*) FROM inventario").fetchone()[0] == 0:
-            c.executemany(
-                "INSERT INTO inventario VALUES (?,?,?,?,?,?,?)",
-                [(n, cat, co, st, d, json.dumps(s, ensure_ascii=False), json.dumps(a, ensure_ascii=False))
-                 for n, cat, co, st, d, s, a in _INV],
-            )
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(pedidos)")}
+        if "presupuesto" not in cols:
+            c.execute("ALTER TABLE pedidos ADD COLUMN presupuesto INTEGER DEFAULT 0")
+        if "riesgo" not in cols:
+            c.execute("ALTER TABLE pedidos ADD COLUMN riesgo TEXT DEFAULT ''")
+        c.executemany(
+            "INSERT OR IGNORE INTO inventario VALUES (?,?,?,?,?,?,?)",
+            [(n, cat, co, st, d, json.dumps(sb, ensure_ascii=False), json.dumps(al, ensure_ascii=False))
+             for n, cat, co, st, d, sb, al in _INV],
+        )
         c.execute("INSERT OR IGNORE INTO config VALUES ('tel_chef','')")
         c.execute("INSERT OR IGNORE INTO config VALUES ('pin','1234')")
         c.commit()
@@ -188,12 +201,12 @@ def _armar(tipo, inv, pref, peso_costo, rng):
     if any(f not in nombres_ok for f in spec["fijos"]):
         return None
 
-    def pick(cat, n):
-        cand = [i for i in pool if i["categoria"] == cat]
+    def pick(cat, n, solo=None):
+        cand = [i for i in pool if i["categoria"] == cat and (solo is None or i["nombre"] in solo)]
         cand.sort(key=lambda i: -_puntaje(i, pref, peso_costo, rng))
         return [i["nombre"] for i in cand[:n]]
 
-    prot = pick("Proteínas", 1)
+    prot = pick("Proteínas", 1, spec.get("prot_solo"))
     if not prot:
         return None
     ing = list(spec["fijos"]) + prot
@@ -265,17 +278,24 @@ def categoria_de(nombre):
 
 
 # ----------------------------------------------------------------- pedidos
-def crear_pedido(mesa, cliente, tel, prop, alergias, notas):
+def crear_pedido(mesa, cliente, tel, prop, alergias, notas, presupuesto=0):
     with closing(_conn()) as c:
         cur = c.execute(
-            "INSERT INTO pedidos(mesa,cliente,tel_cliente,plato,tipo,ingredientes,precio,alergias,notas,estado,indicacion,creado)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO pedidos(mesa,cliente,tel_cliente,plato,tipo,ingredientes,precio,alergias,notas,"
+            "estado,indicacion,creado,presupuesto,riesgo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (mesa, cliente, tel, prop["nombre"], prop["tipo"],
              json.dumps(prop["ingredientes"], ensure_ascii=False), prop["precio"],
-             ", ".join(alergias), notas, "Nuevo", "", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+             ", ".join(alergias), notas, "Nuevo", "", datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             int(presupuesto), ""),
         )
         c.commit()
         return cur.lastrowid
+
+
+def set_riesgo(pid, alergia):
+    with closing(_conn()) as c:
+        c.execute("UPDATE pedidos SET riesgo=? WHERE id=?", (alergia, pid))
+        c.commit()
 
 
 def get_pedido(pid):
@@ -364,40 +384,177 @@ def dinero(v):
     return "$" + f"{int(v):,}".replace(",", ".")
 
 
-# ----------------------------------------------------------------- interfaz común
+# ----------------------------------------------------------------- WhatsApp: números y envío
+def esc(t):
+    return html.escape(str(t if t is not None else ""))
+
+
+def _num(t):
+    n = "".join(ch for ch in str(t) if ch.isdigit())
+    return "57" + n if len(n) == 10 else n
+
+
+def fmt_tel(t):
+    n = "".join(ch for ch in str(t) if ch.isdigit())[-10:]
+    return f"{n[:3]} {n[3:6]} {n[6:]}" if len(n) == 10 else str(t)
+
+
+def get_telefonos():
+    crudo = get_config("tel_chef").replace(";", ",").replace("\n", ",")
+    lista = ["".join(ch for ch in x if ch.isdigit()) for x in crudo.split(",")]
+    lista = [x for x in lista if len(x) >= 10]
+    return lista or list(TELS_DEFAULT)
+
+
+def set_telefonos(texto):
+    lista = ["".join(ch for ch in x if ch.isdigit()) for x in texto.replace(";", ",").replace("\n", ",").split(",")]
+    set_config("tel_chef", ",".join(x for x in lista if len(x) >= 10))
+
+
+def auto_activo():
+    return all(os.environ.get(k) for k in ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM"))
+
+
+def enviar_auto(texto):
+    """Envío automático por Twilio (opcional). Devuelve cuántos mensajes salieron, o None si está apagado."""
+    if not auto_activo():
+        return None
+    import base64
+    import urllib.request
+    sid, tok, de = os.environ["TWILIO_SID"], os.environ["TWILIO_TOKEN"], os.environ["TWILIO_FROM"]
+    ok = 0
+    for t in get_telefonos():
+        datos = urllib.parse.urlencode({"From": "whatsapp:" + de, "To": "whatsapp:+" + _num(t), "Body": texto}).encode()
+        req = urllib.request.Request(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json", data=datos)
+        req.add_header("Authorization", "Basic " + base64.b64encode(f"{sid}:{tok}".encode()).decode())
+        try:
+            urllib.request.urlopen(req, timeout=10)
+            ok += 1
+        except Exception:
+            pass
+    return ok
+
+
+# ----------------------------------------------------------------- verificación del chef
+def alergenos_de(ingredientes):
+    inv = {i["nombre"]: i for i in get_inventario()}
+    out = set()
+    for n in ingredientes:
+        out |= set(inv.get(n, {}).get("alergenos", []))
+    return out
+
+
+def verificar(p):
+    """Lista de (ok, texto) con las revisiones que hace el chef."""
+    alergias = {a.strip() for a in (p.get("alergias") or "").split(",") if a.strip()}
+    choque = alergenos_de(p["ingredientes"]) & alergias
+    if p.get("riesgo"):
+        r1 = (False, f"Riesgo: traza de {p['riesgo']} en la salsa")
+    elif choque:
+        r1 = (False, "Contiene " + ", ".join(sorted(choque)))
+    else:
+        r1 = (True, "Alérgenos del plato sin coincidencias con el cliente")
+    inv = {i["nombre"]: i for i in get_inventario()}
+    faltan = [n for n in p["ingredientes"] if inv.get(n, {}).get("stock", 0) <= 0]
+    r2 = (False, "Sin stock: " + ", ".join(faltan)) if faltan and p["estado"] == "Nuevo" else (True, "Ingredientes disponibles en despensa")
+    pres = p.get("presupuesto") or 0
+    if pres and p["precio"] > pres:
+        r3 = (False, f"Precio {dinero(p['precio'])} supera el presupuesto {dinero(pres)}")
+    else:
+        r3 = (True, f"Precio {dinero(p['precio'])} dentro del presupuesto" + (f" {dinero(pres)}" if pres else ""))
+    return [r1, r2, r3]
+
+
+# ----------------------------------------------------------------- piezas visuales
+def burbuja(quien, texto):
+    return f"<div class='b {quien}'>{esc(texto)}</div>"
+
+
+def pasos(actual):
+    nombres = ["1 · Escanea el QR", "2 · Vektra propone", "3 · El chef verifica", "4 · Cocina despacha"]
+    cls = lambda i: "done" if i < actual else ("on" if i == actual else "")
+    return "<div class='steps'>" + "".join(f"<span class='{cls(i)}'>{t}</span>" for i, t in enumerate(nombres)) + "</div>"
+
+
+def qr_pixels():
+    celdas = "".join("<i class='%s'></i>" % ("o" if (i * 7 + (i >> 3) * 3) % 5 < 2 else "") for i in range(81))
+    return f"<div class='qr'>{celdas}</div>"
+
+
+def html_despensa(resaltar=(), limite=12):
+    inv = [i for i in get_inventario() if i["categoria"] != "Fijos" and i["stock"] > 0]
+    inv.sort(key=lambda i: i["dias"])
+    filas = []
+    for i in inv[:limite]:
+        d = i["dias"]
+        color = "var(--or)" if d <= 2 else "var(--gn)"
+        clase = "row res" if i["nombre"] in resaltar else "row"
+        plural = "s" if d != 1 else ""
+        ancho = int(min(d, 7) / 7 * 100)
+        filas.append(f"<div class='{clase}'><span class='n'>{esc(i['nombre'])}</span>"
+                     f"<span class='bar'><i style='width:{ancho}%;background:{color}'></i></span>"
+                     f"<span class='d'>{d} día{plural}</span></div>")
+    return ("<div class='pn'><h2>DESPENSA EN VIVO · días para vencer</h2>" + "".join(filas) +
+            "<div class='note' style='margin-top:6px'>Naranja: por vencer, Vektra lo ofrece primero. "
+            "Borde magenta: reservado para el pedido activo.</div></div>")
+
+
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&display=swap');
-html, body, [class*="st-"], .stApp { font-family: 'Chakra Petch', 'Segoe UI', sans-serif; }
-.stApp { background: radial-gradient(1200px 600px at 85% -10%, #2a0f4d 0%, transparent 60%),
-                     radial-gradient(900px 500px at -10% 10%, #06284d 0%, transparent 55%), #07070f; }
-h1, h2, h3 { letter-spacing: .02em; }
-h1 { background: linear-gradient(90deg, #00b3ff, #b026ff 55%, #ff2bd6); -webkit-background-clip: text;
-     -webkit-text-fill-color: transparent; font-weight: 700; }
-.nyx { border: 1px solid #00b3ff66; border-left: 4px solid #00b3ff; background: #0b1226cc; padding: .8rem 1rem;
-       border-radius: 2px 14px 2px 14px; box-shadow: 0 0 18px #00b3ff22; margin: .4rem 0 1rem; }
-.nyx b { color: #00d5ff; }
-.plato { border: 1px solid #b026ff88; background: linear-gradient(135deg, #14102a, #0c0c1c);
-         padding: 1rem 1.1rem; border-radius: 2px 18px 2px 18px; margin: .6rem 0 .2rem;
-         box-shadow: 0 0 22px #b026ff22; }
-.plato.sel { border-color: #ff2bd6; box-shadow: 0 0 26px #ff2bd655; }
-.plato .nivel { color: #00d5ff; font-size: .8rem; }
-.plato .nom { font-size: 1.15rem; font-weight: 700; color: #fff; }
-.plato .ing { color: #bfc3e6; font-size: .92rem; margin: .3rem 0; }
-.plato .precio { color: #ff2bd6; font-weight: 700; font-size: 1.25rem; }
-.pill { display:inline-block; padding:.1rem .6rem; border:1px solid #c0c4d8; color:#c0c4d8; border-radius:99px; font-size:.8rem; }
-.pill.nuevo { border-color:#ff2bd6; color:#ff2bd6; } .pill.prep { border-color:#ffb020; color:#ffb020; }
-.pill.listo { border-color:#27e0a3; color:#27e0a3; }
-.stButton>button, .stLinkButton>a { border: 1px solid #b026ff; border-radius: 2px 12px 2px 12px; }
-.stButton>button:hover, .stLinkButton>a:hover { border-color:#ff2bd6; box-shadow: 0 0 14px #ff2bd666; }
-.stButton>button:focus-visible { outline: 2px solid #00d5ff; }
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Rajdhani:wght@500;600&display=swap');
+:root{--bg:#07060f;--pn:#100e22;--ink:#e8f6ff;--mut:#8fa3c4;--cy:#19f0ff;--mg:#ff2bd6;--or:#ff9a1f;--gn:#38ff9c;--rd:#ff4d6d}
+.stApp, .stApp p, .stApp label, .stApp li, .stApp input, .stApp textarea, .stApp button, .stApp [data-testid="stMarkdownContainer"]
+  { font-family: 'Rajdhani', system-ui, sans-serif; font-weight: 500; font-size: 1.05rem; }
+.stApp { background: radial-gradient(ellipse at 15% 0, #1c1245, #07060f 60%) fixed; }
+.block-container, [data-testid="stMainBlockContainer"] { max-width: __ANCHO__px !important; padding-top: 1.4rem !important; }
+__MARCO__
+h1, h2, h3 { font-family: 'Orbitron', sans-serif !important; }
+h1 { font-weight: 800 !important; letter-spacing: .14em; color: var(--cy); text-shadow: 0 0 18px var(--cy); }
+h2, h3 { color: var(--mg); font-weight: 600 !important; }
+.sub { color: var(--mut); margin: -6px 0 12px; }
+.steps { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+.steps span { padding:5px 11px; border:1px solid #2a2860; border-radius:20px; color:var(--mut); font-size:.9rem; }
+.steps span.on { border-color:var(--mg); color:var(--mg); box-shadow:0 0 12px rgba(255,43,214,.4); }
+.steps span.done { border-color:var(--gn); color:var(--gn); }
+.b { max-width:88%; padding:8px 12px; border-radius:14px; margin:6px 0; }
+.b.v { background:#1b1840; border:1px solid var(--cy); margin-right:auto; }
+.b.u { background:#3a0f36; border:1px solid var(--mg); margin-left:auto; }
+.qr { margin:22px auto 14px; display:grid; grid-template-columns:repeat(9,16px); gap:2px; width:max-content; }
+.qr i { width:16px; height:16px; background:var(--cy); } .qr i.o { background:transparent; }
+.card { background:#14122b; border:1px solid var(--mg); border-radius:12px; padding:10px 12px; margin:10px 0 4px; }
+.card.sel { box-shadow:0 0 22px rgba(255,43,214,.45); }
+.card b { font-family:'Orbitron',sans-serif; font-weight:600; font-size:.95rem; color:var(--cy); }
+.card .pr { float:right; color:var(--gn); font-weight:600; }
+.card p { margin:4px 0; color:var(--ink); }
+.card ul { margin:6px 0; padding-left:18px; color:var(--mut); font-size:.95rem; }
+.card .fr { color:var(--or); }
+.pn { background:var(--pn); border:1px solid #2a2860; border-radius:14px; padding:12px 14px; margin:12px 0; }
+.pn h2 { font-size:.9rem !important; margin:0 0 8px; }
+.pill { display:inline-block; padding:1px 10px; border-radius:12px; font-size:.85rem; border:1px solid var(--mut); color:var(--mut); }
+.pill.nuevo { border-color:var(--mg); color:var(--mg); } .pill.prep { border-color:var(--or); color:var(--or); }
+.pill.listo { border-color:var(--gn); color:var(--gn); } .pill.rech { border-color:var(--rd); color:var(--rd); }
+.pill.al { border-color:var(--rd); color:var(--rd); margin-right:4px; }
+.row { display:flex; align-items:center; gap:8px; margin:5px 0; padding:3px 6px; border-radius:6px; border:1px solid transparent; }
+.row.res { border-color:var(--mg); background:rgba(255,43,214,.08); }
+.row .n { width:130px; } .row .d { width:70px; text-align:right; font-size:.85rem; color:var(--mut); }
+.row .bar { flex:1; height:8px; background:#1b1840; border-radius:4px; overflow:hidden; }
+.row .bar i { display:block; height:100%; }
+.ck { margin:3px 0; } .ck.ok { color:var(--gn); } .ck.no { color:var(--rd); }
+.note { color:var(--mut); font-size:.9rem; }
+.stButton>button, .stLinkButton>a { background:#15132e; border:1px solid var(--mut); border-radius:8px; color:var(--ink); }
+.stButton>button:hover, .stLinkButton>a:hover, .stButton>button:focus-visible { border-color:var(--cy); color:var(--cy); }
+.stButton>button[kind="primary"] { border-color:var(--gn); color:var(--gn); background:#0f2a1e; }
 </style>
 """
 
+MARCO = """.block-container, [data-testid="stMainBlockContainer"] { background:#100e22; border:2px solid var(--cy);
+  border-radius:28px; box-shadow:0 0 30px rgba(25,240,255,.25); margin-top:12px; padding-bottom:1.5rem !important; }"""
 
-def inject_css():
+
+def inject_css(ancho=460, marco=False):
     import streamlit as st
-    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown(CSS.replace("__ANCHO__", str(ancho)).replace("__MARCO__", MARCO if marco else ""),
+                unsafe_allow_html=True)
 
 
 def panel_red():
