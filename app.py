@@ -25,11 +25,6 @@ def ir(n):
     ss.paso = n
 
 
-with st.sidebar:
-    with st.expander("📡 Conexión de red (IP)"):
-        C.panel_red()
-
-
 def indice_pasos():
     if ss.pedido_id:
         p = C.get_pedido(ss.pedido_id)
@@ -89,7 +84,7 @@ elif ss.paso == 2:
 
 # ------------------------------------------------------------------ 3 · gustos
 elif ss.paso == 3:
-    tipo = st.pills("Plato", ["Sorpréndeme"] + list(C.TIPOS), selection_mode="single",
+    tipo = st.pills("Plato", ["Sorpréndeme"] + list(C.get_tipos()), selection_mode="single",
                     default="Sorpréndeme", key="w_tipo") or "Sorpréndeme"
     sabores = st.pills("Sabores", C.SABORES, selection_mode="multi", key="w_sab") or []
     libres = [i["nombre"] for i in C.get_inventario() if i["categoria"] != "Fijos"]
@@ -142,7 +137,7 @@ elif ss.paso == 4:
 
     if ss.props and ss.sel is not None and ss.sel < len(ss.props):
         base = ss.props[ss.sel]
-        fijos = list(C.TIPOS[base["tipo"]]["fijos"])
+        fijos = [n for n in base["ingredientes"] if C.categoria_de(n) == "Fijos"]
         ing = list(base["ingredientes"])
         with st.expander(f"Ajustar: {base['nombre']}", expanded=True):
             cat = lambda c: [n for n in ing if C.categoria_de(n) == c]

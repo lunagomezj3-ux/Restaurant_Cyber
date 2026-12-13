@@ -1,10 +1,12 @@
-"""Núcleo del simulador: inventario, IA de platos, pedidos, WhatsApp y red."""
+"""Núcleo del simulador: inventario, IA de platos, pedidos, usuarios y WhatsApp."""
 import html
+import hashlib
+import hmac
 import json
 import math
 import os
 import random
-import socket
+import secrets
 import sqlite3
 import time
 import urllib.parse
@@ -70,7 +72,7 @@ _INV = [
     ("Papa a la francesa", "Fijos", 1500, 60, 4, [], []),
 ]
 
-TIPOS = {
+_TIPOS_INICIALES = {   # platos que se cargan la primera vez; después se editan desde la app (Chef → Platos)
     "SALCHIPAPA CYBER": dict(fijos=["Papa a la francesa"], prot_solo=["Salchicha", "Chorizo", "Pollo crocante", "Cerdo ahumado", "Proteína vegetal"], base=False, veg=1, salsa=2, comp=1),
     "MATRIX BOWL": dict(fijos=[], base=True, veg=2, salsa=1, comp=1),
     "NEXUS BURGER": dict(fijos=["Pan brioche"], base=False, veg=2, salsa=1, comp=1),
@@ -103,6 +105,9 @@ def init_db():
                 precio INTEGER, alergias TEXT, notas TEXT, estado TEXT, indicacion TEXT, creado TEXT,
                 presupuesto INTEGER DEFAULT 0, riesgo TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS config(clave TEXT PRIMARY KEY, valor TEXT);
+            CREATE TABLE IF NOT EXISTS usuarios(usuario TEXT PRIMARY KEY COLLATE NOCASE, sal TEXT, clave TEXT, rol TEXT);
+            CREATE TABLE IF NOT EXISTS platos(nombre TEXT PRIMARY KEY, fijos TEXT, prot_solo TEXT,
+                base INTEGER, veg INTEGER, salsa INTEGER, comp INTEGER, activo INTEGER DEFAULT 1, orden INTEGER);
             """
         )
         cols = {r["name"] for r in c.execute("PRAGMA table_info(pedidos)")}
@@ -116,7 +121,16 @@ def init_db():
              for n, cat, co, st, d, sb, al in _INV],
         )
         c.execute("INSERT OR IGNORE INTO config VALUES ('tel_chef','')")
-        c.execute("INSERT OR IGNORE INTO config VALUES ('pin','1234')")
+        if not c.execute("SELECT 1 FROM usuarios LIMIT 1").fetchone():     # usuario inicial: CHEF / 1234
+            sal = secrets.token_hex(16)
+            c.execute("INSERT INTO usuarios VALUES (?,?,?,?)", ("CHEF", sal, _hash("1234", sal), "chef"))
+        if not c.execute("SELECT 1 FROM platos LIMIT 1").fetchone():       # solo se siembra si está vacía
+            c.executemany(
+                "INSERT INTO platos VALUES (?,?,?,?,?,?,?,1,?)",
+                [(n, json.dumps(s["fijos"], ensure_ascii=False),
+                  json.dumps(s["prot_solo"], ensure_ascii=False) if s.get("prot_solo") else "",
+                  int(s["base"]), s["veg"], s["salsa"], s["comp"], k)
+                 for k, (n, s) in enumerate(_TIPOS_INICIALES.items())])
         c.commit()
 
 
@@ -159,6 +173,150 @@ def descontar(nombres):
         c.commit()
 
 
+# ----------------------------------------------------------------- platos del menú (editables)
+CATEGORIAS = ["Proteínas", "Bases", "Vegetales y frutas", "Salsas", "Complementos", "Fijos"]
+
+
+def get_tipos(solo_activos=True):
+    """Dict nombre -> especificación, en el orden del menú."""
+    with closing(_conn()) as c:
+        filas = c.execute("SELECT * FROM platos" + (" WHERE activo=1" if solo_activos else "") +
+                          " ORDER BY orden, rowid").fetchall()
+    return {f["nombre"]: dict(fijos=json.loads(f["fijos"] or "[]"),
+                              prot_solo=json.loads(f["prot_solo"]) if f["prot_solo"] else None,
+                              base=bool(f["base"]), veg=f["veg"], salsa=f["salsa"], comp=f["comp"],
+                              activo=bool(f["activo"]))
+            for f in filas}
+
+
+def guardar_plato(original, nombre, fijos, prot_solo, base, veg, salsa, comp, activo=True):
+    """Crea un plato (original=None) o edita/renombra uno existente. Devuelve un texto de error o None."""
+    nombre = " ".join((nombre or "").split()).upper()
+    if not nombre:
+        return "Escribe el nombre del plato."
+    if len(nombre) > 40:
+        return "El nombre es muy largo (máximo 40 letras)."
+    if nombre.lower() == "sorpréndeme":
+        return "Ese nombre está reservado."
+    existentes = list(get_tipos(solo_activos=False))
+    if any(n.lower() == nombre.lower() and n != original for n in existentes):
+        return f"Ya existe un plato llamado {nombre}."
+    if not activo and original and not any(n != original for n, s in get_tipos().items()):
+        return "Debe quedar al menos un plato activo en el menú."
+    vals = (nombre, json.dumps(list(fijos), ensure_ascii=False),
+            json.dumps(list(prot_solo), ensure_ascii=False) if prot_solo else "",
+            int(bool(base)), int(veg), int(salsa), int(comp), int(bool(activo)))
+    with closing(_conn()) as c:
+        if original is None:
+            orden = (c.execute("SELECT COALESCE(MAX(orden),-1)+1 FROM platos").fetchone()[0])
+            c.execute("INSERT INTO platos VALUES (?,?,?,?,?,?,?,?,?)", vals + (orden,))
+        else:
+            c.execute("UPDATE platos SET nombre=?, fijos=?, prot_solo=?, base=?, veg=?, salsa=?, comp=?, activo=? "
+                      "WHERE nombre=?", vals + (original,))
+        c.commit()
+    return None
+
+
+def eliminar_plato(nombre):
+    if not any(n != nombre for n in get_tipos()):
+        return "Debe quedar al menos un plato activo en el menú."
+    with closing(_conn()) as c:
+        c.execute("DELETE FROM platos WHERE nombre=?", (nombre,))
+        c.commit()
+    return None
+
+
+def agregar_ingrediente(nombre, categoria, costo, stock, dias, sabores, alergenos):
+    nombre = " ".join((nombre or "").split())
+    if not nombre:
+        return "Escribe el nombre del ingrediente."
+    with closing(_conn()) as c:
+        if any(r["nombre"].lower() == nombre.lower() for r in c.execute("SELECT nombre FROM inventario")):
+            return f"Ya existe el ingrediente {nombre}."
+        c.execute("INSERT INTO inventario VALUES (?,?,?,?,?,?,?)",
+                  (nombre, categoria, int(costo), int(stock), int(dias),
+                   json.dumps(list(sabores), ensure_ascii=False), json.dumps(list(alergenos), ensure_ascii=False)))
+        c.commit()
+    return None
+
+
+# ----------------------------------------------------------------- usuarios
+ROLES = {"chef": "Chef (acceso total)", "cocina": "Cocina (comandas y datos)"}
+
+
+def _hash(clave, sal):
+    return hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), bytes.fromhex(sal), 120_000).hex()
+
+
+def verificar_login(usuario, clave):
+    """Devuelve {'usuario','rol'} si las credenciales son correctas, si no None."""
+    with closing(_conn()) as c:
+        r = c.execute("SELECT * FROM usuarios WHERE usuario=?", ((usuario or "").strip(),)).fetchone()
+    sal = r["sal"] if r else "00" * 16
+    ok = hmac.compare_digest(_hash(clave or "", sal), r["clave"] if r else "x")
+    return {"usuario": r["usuario"], "rol": r["rol"]} if (r and ok) else None
+
+
+def listar_usuarios():
+    with closing(_conn()) as c:
+        return [dict(r) for r in c.execute("SELECT usuario, rol FROM usuarios ORDER BY rol, usuario")]
+
+
+def _validar_clave(clave):
+    return "La contraseña debe tener al menos 4 caracteres." if len(clave or "") < 4 else None
+
+
+def crear_usuario(usuario, clave, rol="cocina"):
+    usuario = (usuario or "").strip()
+    if not (3 <= len(usuario) <= 30) or not all(ch.isalnum() or ch in "_.-" for ch in usuario):
+        return "El usuario debe tener 3 a 30 caracteres: letras, números, punto, guion o guion bajo."
+    err = _validar_clave(clave)
+    if err:
+        return err
+    if rol not in ROLES:
+        return "Rol no válido."
+    sal = secrets.token_hex(16)
+    with closing(_conn()) as c:
+        if c.execute("SELECT 1 FROM usuarios WHERE usuario=?", (usuario,)).fetchone():
+            return f"El usuario {usuario} ya existe."
+        c.execute("INSERT INTO usuarios VALUES (?,?,?,?)", (usuario, sal, _hash(clave, sal), rol))
+        c.commit()
+    return None
+
+
+def cambiar_clave(usuario, clave):
+    err = _validar_clave(clave)
+    if err:
+        return err
+    sal = secrets.token_hex(16)
+    with closing(_conn()) as c:
+        c.execute("UPDATE usuarios SET sal=?, clave=? WHERE usuario=?", (sal, _hash(clave, sal), usuario))
+        c.commit()
+    return None
+
+
+def _quedaria_sin_chef(c, usuario):
+    return not c.execute("SELECT 1 FROM usuarios WHERE rol='chef' AND usuario<>?", (usuario,)).fetchone()
+
+
+def cambiar_rol(usuario, rol):
+    with closing(_conn()) as c:
+        if rol != "chef" and _quedaria_sin_chef(c, usuario):
+            return "Debe quedar al menos un usuario con rol Chef."
+        c.execute("UPDATE usuarios SET rol=? WHERE usuario=?", (rol, usuario))
+        c.commit()
+    return None
+
+
+def eliminar_usuario(usuario):
+    with closing(_conn()) as c:
+        if _quedaria_sin_chef(c, usuario):
+            return "Debe quedar al menos un usuario con rol Chef."
+        c.execute("DELETE FROM usuarios WHERE usuario=?", (usuario,))
+        c.commit()
+    return None
+
+
 # ----------------------------------------------------------------- IA de platos
 def _disponible(i, pref):
     if i["stock"] <= 0:
@@ -194,8 +352,7 @@ def precio_de(nombres, porcion="Normal"):
     return int(math.ceil(bruto / 500.0) * 500)
 
 
-def _armar(tipo, inv, pref, peso_costo, rng):
-    spec = TIPOS[tipo]
+def _armar(spec, inv, pref, peso_costo, rng):
     pool = [i for i in inv if _disponible(i, pref)]
     nombres_ok = {i["nombre"] for i in pool}
     if any(f not in nombres_ok for f in spec["fijos"]):
@@ -225,9 +382,15 @@ def generar(pref, semilla=None):
     rng = random.Random(semilla if semilla is not None else time.time_ns())
     inv = get_inventario()
     avisos, props, vistos = [], [], set()
+    catalogo = get_tipos()
+    if not catalogo:
+        return [], ["No hay platos activos en el menú. El chef debe activar al menos uno."]
     elegido = pref.get("tipo", "Sorpréndeme")
+    if elegido not in catalogo:        # "Sorpréndeme", o un plato que el chef acaba de renombrar o desactivar
+        elegido = "Sorpréndeme"
     if elegido == "Sorpréndeme":
-        tipos = rng.sample(list(TIPOS), 3)
+        nombres = list(catalogo)
+        tipos = rng.sample(nombres, 3) if len(nombres) >= 3 else [rng.choice(nombres) for _ in range(3)]
     else:
         tipos = [elegido] * 3
     pesos = {0: -1.2, 1: 0.0, 2: 0.8}
@@ -235,7 +398,7 @@ def generar(pref, semilla=None):
         ing = None
         for intento in range(8):
             peso = pesos[k] if intento == 0 else (-3.0 if intento > 3 else -1.2)
-            cand = _armar(tipo, inv, pref, peso, rng)
+            cand = _armar(catalogo[tipo], inv, pref, peso, rng)
             if cand is None:
                 break
             if precio_de(cand, pref.get("porcion", "Normal")) <= pref.get("presupuesto", 10**9):
@@ -259,7 +422,7 @@ def generar(pref, semilla=None):
     for p, e in zip(props, etiquetas):
         p["nivel"] = e
     if not props:
-        if elegido != "Sorpréndeme" and _armar(elegido, inv, pref, -3.0, rng) is None:
+        if elegido != "Sorpréndeme" and _armar(catalogo[elegido], inv, pref, -3.0, rng) is None:
             avisos.append(f"{elegido} no se puede preparar con tus restricciones o con el inventario actual. Prueba otro tipo de plato.")
         else:
             avisos.append("Con ese presupuesto no alcanza para un plato completo. Sube el presupuesto o baja el tamaño de la porción.")
@@ -364,20 +527,6 @@ def texto_para_chef(p):
 
 def texto_para_cliente(p, mensaje):
     return f"Hola {p['cliente']}, te escribe el chef de {RESTAURANTE} sobre tu pedido #{p['id']} ({p['plato']}): {mensaje}"
-
-
-def ip_local():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))
-        return s.getsockname()[0]
-    except OSError:
-        try:
-            return socket.gethostbyname(socket.gethostname())
-        except OSError:
-            return "127.0.0.1"
-    finally:
-        s.close()
 
 
 def dinero(v):
@@ -555,29 +704,3 @@ def inject_css(ancho=460, marco=False):
     import streamlit as st
     st.markdown(CSS.replace("__ANCHO__", str(ancho)).replace("__MARCO__", MARCO if marco else ""),
                 unsafe_allow_html=True)
-
-
-def panel_red():
-    """Muestra la IP, las direcciones de cliente y chef y el QR."""
-    import streamlit as st
-    ip = ip_local()
-    try:
-        from streamlit import config
-        puerto = config.get_option("server.port")
-    except Exception:
-        puerto = 8501
-    url_cliente = f"http://{ip}:{puerto}"
-    url_chef = f"http://{ip}:{puerto}/Chef"
-    st.markdown(f"**IP del servidor:** `{ip}`")
-    st.markdown(f"Cliente (mesa): `{url_cliente}`")
-    st.markdown(f"Chef (otro teléfono): `{url_chef}`")
-    try:
-        import io
-        import qrcode
-        img = qrcode.make(url_cliente)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        st.image(buf.getvalue(), caption="QR de la mesa", width=180)
-    except Exception:
-        st.caption("Instala `qrcode[pil]` para ver el QR de la mesa.")
-    st.caption("Los teléfonos deben estar en el mismo Wi-Fi que este computador.")
