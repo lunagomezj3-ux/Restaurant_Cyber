@@ -5,8 +5,10 @@
 2. `streamlit run app.py` (queda abierta a toda la red por `.streamlit/config.toml`)
 
 ## Los dos teléfonos (mismo Wi-Fi que el computador)
-- **Cliente:** `http://TU_IP:8501`. Flujo: QR → alergias y dieta → presupuesto → gustos → propuestas → enviar a cocina.
-- **Chef / cocina:** `http://TU_IP:8501/Chef` · usuario inicial `CHEF`, contraseña `1234` (cámbiala en Ajustes).
+- **Cliente:** `http://TU_IP:8501`. No ve fechas de vencimiento ni la despensa. Flujo: QR → alergias y dieta → presupuesto → gustos → propuestas → enviar a cocina.
+- **Chef / cocina:** misma dirección. En el panel lateral (flecha `>` arriba a la izquierda) está **🔒 Personal autorizado**:
+  inicia sesión y la pantalla pasa a ser el panel de cocina. Usuario inicial `CHEF`, contraseña `1234` (cámbiala en Ajustes).
+  "Cerrar sesión" (panel lateral) vuelve a la vista de cliente.
   Ve la comanda con la verificación (alérgenos, despensa, precio), aprueba o rechaza, y escribe indicaciones.
 
 ## Acceso con usuario y contraseña

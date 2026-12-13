@@ -2,10 +2,16 @@
 import streamlit as st
 
 import core as C
+import panel
 
 st.set_page_config(page_title=f"{C.ASISTENTE} · {C.RESTAURANTE}", page_icon="🌆", layout="centered")
 C.init_db()
-C.inject_css(ancho=460, marco=True)
+staff = panel.sesion_vigente()
+C.inject_css(ancho=760 if staff else 460, marco=not staff)
+panel.sidebar(staff)
+if staff:                      # personal autorizado: se muestra el panel en lugar del flujo del cliente
+    panel.render(staff)
+    st.stop()
 
 ss = st.session_state
 for _k, _v in dict(paso=0, log=[], props=[], avisos=[], sel=None, pref={}, datos={},
@@ -110,15 +116,12 @@ elif ss.paso == 4:
     for idx, pr in enumerate(ss.props):
         ing = pr["ingredientes"]
         gusto = sorted({s for n in ing for s in inv[n]["sabores"] if s in pref.get("sabores", [])})
-        frescos = [(n, inv[n]["dias"]) for n in ing if inv[n]["dias"] <= 2 and inv[n]["categoria"] != "Fijos"]
         li = ""
         if pref.get("alergias"):
             li += f"<li>Sin {C.esc(', '.join(pref['alergias']))}</li>"
         li += "<li>Dentro de tu presupuesto</li>"
         if gusto:
             li += f"<li>Va con tu gusto: {C.esc(', '.join(gusto))}</li>"
-        for n, d in frescos:
-            li += f"<li class='fr'>Usa {C.esc(n)} fresco que vence en {d} día{'s' if d != 1 else ''}</li>"
         sel = " sel" if ss.sel == idx else ""
         st.markdown(f"<div class='card{sel}'><b>{C.esc(pr['nombre'])}</b><span class='pr'>{C.dinero(pr['precio'])}</span>"
                     f"<p>{C.esc(', '.join(ing))}</p><ul>{li}</ul></div>", unsafe_allow_html=True)
@@ -222,7 +225,6 @@ else:
             st.caption(f"Enviado automáticamente a {ss.auto} número(s).")
         for t in C.get_telefonos():
             st.link_button(f"📲 {C.fmt_tel(t)}", C.wa_link(t, C.texto_para_chef(p)), use_container_width=True)
-    st.markdown(C.html_despensa(set(p["ingredientes"]), limite=8), unsafe_allow_html=True)
     if st.button("➕ Pedir otro plato", use_container_width=True):
         ss.clear()
         st.rerun()
