@@ -689,7 +689,20 @@ h2, h3 { color: var(--mg); font-weight: 600 !important; }
 .row .bar { flex:1; height:8px; background:#1b1840; border-radius:4px; overflow:hidden; }
 .row .bar i { display:block; height:100%; }
 .ck { margin:3px 0; } .ck.ok { color:var(--gn); } .ck.no { color:var(--rd); }
-.note { color:var(--mut); font-size:.9rem; }
+.note { color:#b9c9e6; font-size:.9rem; }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] * { color:#b9c9e6 !important; opacity:1 !important; }
+.stTabs [data-baseweb="tab-list"] { gap:6px; border-bottom:1px solid #2a2860; flex-wrap:wrap; }
+.stTabs [data-baseweb="tab"] { background:#15132e; border:1px solid #2a2860; border-radius:10px 10px 0 0; padding:8px 14px; height:auto; }
+.stTabs [data-baseweb="tab"] p, .stTabs [data-baseweb="tab"] span { color:#cfe3ff !important; font-weight:600; }
+.stTabs [data-baseweb="tab"]:hover { border-color:var(--cy); }
+.stTabs [aria-selected="true"] { background:#2a1040; border-color:var(--mg); box-shadow:0 0 14px rgba(255,43,214,.35); }
+.stTabs [aria-selected="true"] p { color:#fff !important; text-shadow:0 0 10px var(--mg); }
+.stTabs [data-baseweb="tab-highlight"] { background:var(--mg) !important; height:3px; }
+.stTabs [data-baseweb="tab-border"] { background:transparent !important; }
+.sec { display:flex; justify-content:space-between; align-items:center; margin:18px 0 6px; padding:8px 14px; border-radius:10px;
+  font-family:'Orbitron',sans-serif; font-weight:600; letter-spacing:.08em; background:#15132e; border:1px solid; border-left-width:6px; }
+.sec span { padding:0 12px; border-radius:12px; background:rgba(255,255,255,.1); }
+.sec.sp { color:#ffd23f; border-color:#ffd23f; } .sec.ot { color:var(--cy); border-color:var(--cy); }
 .stButton>button, .stLinkButton>a { background:#15132e; border:1px solid var(--mut); border-radius:8px; color:var(--ink); }
 .stButton>button:hover, .stLinkButton>a:hover, .stButton>button:focus-visible { border-color:var(--cy); color:var(--cy); }
 .stButton>button[kind="primary"] { border-color:var(--gn); color:var(--gn); background:#0f2a1e; }

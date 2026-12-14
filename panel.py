@@ -89,7 +89,7 @@ def render(actual):
             st.caption(f"{nuevos} por aceptar · {len(pedidos)} activos · se actualiza solo cada 4 s")
             if not pedidos:
                 st.info("Aún no hay comandas. Cuando un cliente confirme un pedido, aparece aquí.")
-            for p in pedidos:
+            def tarjeta(p):
                 clase = {"Nuevo": "nuevo", "En preparación": "prep", "Listo": "listo"}[p["estado"]]
                 chk = C.verificar(p)
                 bloqueado = not chk[0][0]
@@ -122,6 +122,15 @@ def render(actual):
                 if p["tel_cliente"]:
                     msg = st.session_state.get(f"ind{p['id']}") or p["indicacion"] or "tu pedido va en camino."
                     st.link_button("📲 Escribirle al cliente por WhatsApp", C.wa_link(p["tel_cliente"], C.texto_para_cliente(p, msg)))
+            if pedidos:
+                salchis = [x for x in pedidos if "salchipapa" in (x["tipo"] or "").lower()]
+                otros = [x for x in pedidos if x not in salchis]
+                for titulo, clase_sec, grupo in (("🍟 SALCHIPAPAS", "sp", salchis), ("🍽️ OTROS PLATOS", "ot", otros)):
+                    st.markdown(f"<div class='sec {clase_sec}'>{titulo}<span>{len(grupo)}</span></div>", unsafe_allow_html=True)
+                    if not grupo:
+                        st.caption("Sin pedidos en este apartado.")
+                    for x in grupo:
+                        tarjeta(x)
         lista()
 
     # ------------------------------------------------------------ datos: ventas, historial y despensa
